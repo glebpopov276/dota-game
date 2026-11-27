@@ -18,6 +18,7 @@ from kivy.core.image import Image as CoreImage
 
 from shared.protocol import encode, decode
 from shared.world import World, W, H, SIZE, SCORE_TO_WIN
+from shared.world_waves import WorldWaves
 
 PORT = 5555
 TICK = 1 / 30
@@ -28,6 +29,7 @@ STATE_HOST_LOBBY = "host_lobby"
 STATE_CLIENT_LOBBY = "client_lobby"
 STATE_GAME = "game"
 STATE_WIN = "win"
+STATE_UPGRADE = "upgrade"
 
 
 class GameWidget(Widget):
@@ -40,6 +42,7 @@ class Game(App):
 
         self.state = STATE_MENU
         self.mode = None
+        self.game_mode = "pvp"
         self.world = World()
         self.my_id = None
         self.host_lock = threading.Lock()
@@ -54,16 +57,19 @@ class Game(App):
         self.state_bullets = []
         self.state_time = 0.0
         self.prev_time = 0.0
+        self.enemies = []
+        self.enemy_bullets = []
+        self.wave = 0
+        self.waiting_upgrade = False
+        self.upgrades_offered = []
 
         self.match_over = False
         self.winner_id = None
         self.reset_requested = False
 
-        # Клавиши (для PC)
         self.keys_pressed = set()
         Window.bind(on_key_down=self._on_key_down, on_key_up=self._on_key_up)
 
-        # Загрузка спрайтов
         try:
             self.tex_host = CoreImage("assets/sprites/player1.png").texture
             self.tex_guest = CoreImage("assets/sprites/player2.png").texture
@@ -72,7 +78,6 @@ class Game(App):
             self.tex_host = None
             self.tex_guest = None
 
-        # Загрузка звуков
         try:
             self.snd_shoot = SoundLoader.load("assets/sounds/shoot.wav")
             self.snd_hit = SoundLoader.load("assets/sounds/hit.wav")
@@ -96,8 +101,6 @@ class Game(App):
         Clock.schedule_interval(self.update, 1 / FPS)
         return self.root
 
-    # ---------- КЛАВИАТУРА ----------
-
     def _on_key_down(self, window, key, scancode, codepoint, modifiers):
         self.keys_pressed.add(key)
 
@@ -116,27 +119,38 @@ class Game(App):
 
         title = Label(
             text="Сетевая 2D-игра",
-            font_size=48,
-            size_hint=(1, 0.2),
+            font_size=42,
+            size_hint=(1, 0.15),
             pos_hint={"center_x": 0.5, "top": 0.95},
         )
         self.root.add_widget(title)
 
         box = BoxLayout(
             orientation="vertical",
-            spacing=20,
-            size_hint=(0.6, 0.5),
+            spacing=12,
+            size_hint=(0.6, 0.7),
             pos_hint={"center_x": 0.5, "center_y": 0.5},
         )
-        btn_host = Button(text="Создать игру (хост)", font_size=24)
-        btn_host.bind(on_press=lambda x: self.start_host())
-        box.add_widget(btn_host)
 
-        btn_client = Button(text="Подключиться (гость)", font_size=24)
-        btn_client.bind(on_press=lambda x: self.show_client_lobby())
-        box.add_widget(btn_client)
+        btn_pvp_host = Button(text="PvP — Хост", font_size=22)
+        btn_pvp_host.bind(on_press=lambda x: self.start_host(mode="pvp"))
+        box.add_widget(btn_pvp_host)
 
-        btn_exit = Button(text="Выход", font_size=24)
+        btn_pvp_client = Button(text="PvP — Гость", font_size=22)
+        btn_pvp_client.bind(on_press=lambda x: self.show_client_lobby(mode="pvp"))
+        box.add_widget(btn_pvp_client)
+
+        btn_waves_host = Button(text="Волны — Хост (PvE)", font_size=22,
+                                background_color=(0.2, 0.6, 1, 1))
+        btn_waves_host.bind(on_press=lambda x: self.start_host(mode="waves"))
+        box.add_widget(btn_waves_host)
+
+        btn_waves_client = Button(text="Волны — Гость (PvE)", font_size=22,
+                                  background_color=(0.2, 0.6, 1, 1))
+        btn_waves_client.bind(on_press=lambda x: self.show_client_lobby(mode="waves"))
+        box.add_widget(btn_waves_client)
+
+        btn_exit = Button(text="Выход", font_size=22)
         btn_exit.bind(on_press=lambda x: self.stop())
         box.add_widget(btn_exit)
 
@@ -144,7 +158,7 @@ class Game(App):
 
     # ---------- ЛОББИ ГОСТЯ ----------
 
-    def show_client_lobby(self):
+    def show_client_lobby(self, mode="pvp"):
         self.state = STATE_CLIENT_LOBBY
         self.clear_root()
 
@@ -179,7 +193,8 @@ class Game(App):
             size_hint=(0.4, 0.1),
             pos_hint={"center_x": 0.5, "center_y": 0.4},
         )
-        btn.bind(on_press=lambda x: self.start_client(self.ip_field.text.strip() or "127.0.0.1"))
+        btn.bind(on_press=lambda x: self.start_client(
+            self.ip_field.text.strip() or "127.0.0.1", mode=mode))
         self.root.add_widget(btn)
 
         btn_back = Button(
@@ -193,8 +208,15 @@ class Game(App):
 
     # ---------- ХОСТ ----------
 
-    def start_host(self):
+    def start_host(self, mode="pvp"):
         self.mode = "host"
+        self.game_mode = mode
+
+        if mode == "waves":
+            self.world = WorldWaves()
+        else:
+            self.world = World()
+
         self.my_id = self.world.add_player("Host")
         self.show_host_lobby()
         threading.Thread(target=self.host_server_thread, daemon=True).start()
@@ -268,12 +290,19 @@ class Game(App):
                 self.world.tick()
                 snap = self.world.snapshot()
 
-                if snap["match_over"] and not self.match_over:
+                if self.game_mode == "pvp" and snap.get("match_over") and not self.match_over:
                     self.match_over = True
                     self.winner_id = snap["winner_id"]
                     Clock.schedule_once(lambda dt: self.show_win_screen(), 0)
                     if self.snd_win:
                         self.snd_win.play()
+
+                if self.game_mode == "waves" and snap.get("game_over") and not self.match_over:
+                    self.match_over = True
+                    self.state = STATE_WIN
+                    Clock.schedule_once(lambda dt: self.show_win_screen(), 0)
+                    if self.snd_death:
+                        self.snd_death.play()
 
             try:
                 conn.sendall(encode("state", snap))
@@ -308,14 +337,19 @@ class Game(App):
                         self.match_over = False
                         self.winner_id = None
                     Clock.schedule_once(lambda dt: self.show_game(), 0)
+                elif msg["t"] == "upgrade":
+                    with self.host_lock:
+                        if hasattr(self.world, "choose_upgrade"):
+                            self.world.choose_upgrade(guest_id, msg["p"]["upgrade"])
 
         with self.host_lock:
             self.world.remove_player(guest_id)
 
     # ---------- ГОСТЬ ----------
 
-    def start_client(self, ip):
+    def start_client(self, ip, mode="pvp"):
         self.mode = "client"
+        self.game_mode = mode
         self.server_ip = ip
         try:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -350,7 +384,13 @@ class Game(App):
                         self.prev_time = self.state_time
                         self.state_players = msg["p"]["players"]
                         self.state_bullets = msg["p"]["bullets"]
+                        self.enemies = msg["p"].get("enemies", [])
+                        self.enemy_bullets = msg["p"].get("enemy_bullets", [])
                         self.state_time = time.time()
+                        self.wave = msg["p"].get("wave", 0)
+                        self.waiting_upgrade = msg["p"].get("waiting_upgrade", False)
+                        self.upgrades_offered = msg["p"].get("upgrades_offered", [])
+                        self.game_over_remote = msg["p"].get("game_over", False)
                 elif msg["t"] == "match_end":
                     self.match_over = True
                     self.winner_id = msg["p"]["winner_id"]
@@ -383,6 +423,14 @@ class Game(App):
         for b in (self.btn_up, self.btn_down, self.btn_left, self.btn_right, self.btn_shoot):
             self.root.add_widget(b)
 
+        self.btn_menu = Button(
+            text="Меню", font_size=16,
+            size_hint=(None, None), size=(80, 50),
+            pos_hint={"right": 0.98, "top": 0.98},
+        )
+        self.btn_menu.bind(on_press=lambda x: self.show_menu())
+        self.root.add_widget(self.btn_menu)
+
     def _btn_active(self, b):
         return b.state == "down"
 
@@ -392,7 +440,6 @@ class Game(App):
             dx -= 1
         if self._btn_active(self.btn_right):
             dx += 1
-        # Клавиши A / D и стрелки
         if 97 in self.keys_pressed or 276 in self.keys_pressed:
             dx -= 1
         if 100 in self.keys_pressed or 275 in self.keys_pressed:
@@ -405,7 +452,6 @@ class Game(App):
             dy -= 1
         if self._btn_active(self.btn_down):
             dy += 1
-        # Клавиши W / S и стрелки
         if 119 in self.keys_pressed or 273 in self.keys_pressed:
             dy -= 1
         if 115 in self.keys_pressed or 274 in self.keys_pressed:
@@ -413,9 +459,9 @@ class Game(App):
         return max(-1, min(1, dy))
 
     def update(self, dt):
-        if self.state != STATE_GAME:
+        if self.state not in (STATE_GAME, STATE_UPGRADE):
             return
-        if not hasattr(self, "game_widget"):
+        if not hasattr(self, "game_widget") and self.state != STATE_UPGRADE:
             return
 
         if self.mode == "host":
@@ -424,6 +470,16 @@ class Game(App):
             self.update_client()
 
     def update_host(self):
+        if hasattr(self.world, "waiting_upgrade") and self.world.waiting_upgrade:
+            if self.state != STATE_UPGRADE:
+                self.state = STATE_UPGRADE
+                self.show_upgrade_screen(self.world.upgrades_offered)
+            return
+
+        if self.state == STATE_UPGRADE:
+            self.state = STATE_GAME
+            self.show_game()
+
         dx = self.get_input_dx()
         dy = self.get_input_dy()
 
@@ -437,9 +493,19 @@ class Game(App):
             self.world.set_input(self.my_id, dx, dy)
             snap = self.world.snapshot()
 
-        self.render_game(snap["players"], snap["bullets"])
+        self.render_game(snap)
 
     def update_client(self):
+        if hasattr(self, "waiting_upgrade") and self.waiting_upgrade:
+            if self.state != STATE_UPGRADE:
+                self.state = STATE_UPGRADE
+                self.show_upgrade_screen(self.upgrades_offered)
+            return
+
+        if self.state == STATE_UPGRADE:
+            self.state = STATE_GAME
+            self.show_game()
+
         dx = self.get_input_dx()
         dy = self.get_input_dy()
 
@@ -457,12 +523,16 @@ class Game(App):
             return
 
         with self.client_lock:
-            snap = dict(self.state_players)
-            bullets = list(self.state_bullets)
+            snap = {
+                "players": dict(self.state_players),
+                "bullets": list(self.state_bullets),
+                "enemies": list(getattr(self, "enemies", [])),
+                "enemy_bullets": list(getattr(self, "enemy_bullets", [])),
+            }
 
-        self.render_game(snap, bullets)
+        self.render_game(snap)
 
-    def render_game(self, players, bullets):
+    def render_game(self, snap):
         w = self.game_widget
         w.canvas.clear()
 
@@ -470,18 +540,35 @@ class Game(App):
         scale_x = sw / W
         scale_y = sh / H
 
+        players = snap.get("players", {})
+        bullets = snap.get("bullets", [])
+        enemies = snap.get("enemies", [])
+        enemy_bullets = snap.get("enemy_bullets", [])
+
         with w.canvas:
             Color(0.08, 0.08, 0.12, 1)
             Rectangle(pos=(0, 0), size=(sw, sh))
 
-            # Пули
             Color(1, 0.9, 0.3, 1)
             for b in bullets:
                 bx = b["x"] * scale_x
                 by = sh - b["y"] * scale_y
                 Rectangle(pos=(bx, by), size=(8, 8))
 
-            # Игроки
+            Color(1, 0.3, 0.3, 1)
+            for eb in enemy_bullets:
+                bx = eb["x"] * scale_x
+                by = sh - eb["y"] * scale_y
+                Rectangle(pos=(bx, by), size=(8, 8))
+
+            # боты
+            for e in enemies:
+                ex = e["x"] * scale_x
+                ey = sh - (e["y"] + 28) * scale_y
+                Color(1, 0.2, 0.2, 1)
+                Rectangle(pos=(ex, ey), size=(28 * scale_x, 28 * scale_y))
+
+            # игроки
             for pid_s, p in players.items():
                 if not p["alive"]:
                     continue
@@ -494,7 +581,7 @@ class Game(App):
                 cy = y + (SIZE * scale_y) / 2
 
                 PushMatrix()
-                Rotate(angle=-angle +180 , origin=(cx, cy))
+                Rotate(angle=-angle, origin=(cx, cy))
 
                 tex = self.tex_host if pid == self.my_id else self.tex_guest
                 if tex:
@@ -512,21 +599,81 @@ class Game(App):
 
                 PopMatrix()
 
+    # ---------- ЭКРАН УСИЛЕНИЙ ----------
+
+    def show_upgrade_screen(self, upgrades):
+        self.state = STATE_UPGRADE
+        self.clear_root()
+
+        title = Label(
+            text="Выберите усиление",
+            font_size=42,
+            size_hint=(1, 0.15),
+            pos_hint={"center_x": 0.5, "top": 0.95},
+        )
+        self.root.add_widget(title)
+
+        box = BoxLayout(
+            orientation="vertical",
+            spacing=20,
+            size_hint=(0.6, 0.5),
+            pos_hint={"center_x": 0.5, "center_y": 0.5},
+        )
+
+        names = {
+            "hp": "+30 HP",
+            "damage": "+5 Урон",
+            "speed": "+1 Скорость",
+            "cooldown": "-15% Кулдаун",
+        }
+
+        for up in upgrades:
+            btn = Button(text=names.get(up, up), font_size=24)
+            btn.bind(on_press=lambda x, u=up: self.pick_upgrade(u))
+            box.add_widget(btn)
+
+        self.root.add_widget(box)
+
+    def pick_upgrade(self, upgrade):
+        if self.mode == "host":
+            with self.host_lock:
+                self.world.choose_upgrade(self.my_id, upgrade)
+        elif self.mode == "client":
+            try:
+                self.sock.sendall(encode("upgrade", {"upgrade": upgrade}))
+            except OSError:
+                pass
+
     # ---------- ЭКРАН ПОБЕДЫ ----------
 
     def show_win_screen(self):
         self.state = STATE_WIN
         self.clear_root()
 
-        if self.winner_id == self.my_id:
-            text = "ПОБЕДА!"
-            color = (0.4, 1, 0.4, 1)
-        else:
-            text = "ПОРАЖЕНИЕ"
+        if self.game_mode == "waves":
+            title_text = "GAME OVER"
             color = (1, 0.4, 0.4, 1)
+            players_dict = self.world.players if self.mode == "host" else self.state_players
+            wave_reached = self.world.wave if self.mode == "host" else getattr(self, "wave", 0)
+            sub_text = f"Волн пройдено: {wave_reached}"
+        else:
+            if self.winner_id == self.my_id:
+                title_text = "ПОБЕДА!"
+                color = (0.4, 1, 0.4, 1)
+            else:
+                title_text = "ПОРАЖЕНИЕ"
+                color = (1, 0.4, 0.4, 1)
+            players_dict = self.world.players if self.mode == "host" else self.state_players
+            sub_text = ""
+            if self.mode == "host":
+                if self.winner_id in players_dict:
+                    sub_text = f"Победитель: {players_dict[self.winner_id]['name']}"
+            else:
+                if str(self.winner_id) in players_dict:
+                    sub_text = f"Победитель: {players_dict[str(self.winner_id)]['name']}"
 
         title = Label(
-            text=text,
+            text=title_text,
             font_size=64,
             color=color,
             size_hint=(1, 0.2),
@@ -534,64 +681,22 @@ class Game(App):
         )
         self.root.add_widget(title)
 
-        players_dict = self.world.players if self.mode == "host" else self.state_players
-        winner_name = "?"
-        if self.mode == "host":
-            if self.winner_id in players_dict:
-                winner_name = players_dict[self.winner_id]["name"]
-        else:
-            if str(self.winner_id) in players_dict:
-                winner_name = players_dict[str(self.winner_id)]["name"]
-
         sub = Label(
-            text=f"Победитель: {winner_name}",
+            text=sub_text,
             font_size=36,
             size_hint=(1, 0.15),
             pos_hint={"center_x": 0.5, "center_y": 0.6},
         )
         self.root.add_widget(sub)
 
-        score_host = 0
-        score_guest = 0
-        for pid_s, p in players_dict.items():
-            if p["name"] == "Host":
-                score_host = p["score"]
-            elif p["name"] == "Guest":
-                score_guest = p["score"]
-
-        score_lbl = Label(
-            text=f"{score_host} : {score_guest}",
-            font_size=64,
-            color=(1, 0.85, 0.3, 1),
-            size_hint=(1, 0.2),
-            pos_hint={"center_x": 0.5, "center_y": 0.4},
-        )
-        self.root.add_widget(score_lbl)
-
         btn = Button(
-            text="Рестарт",
+            text="В меню",
             font_size=28,
             size_hint=(0.4, 0.12),
             pos_hint={"center_x": 0.5, "y": 0.1},
         )
-        btn.bind(on_press=lambda x: self.request_reset())
+        btn.bind(on_press=lambda x: self.show_menu())
         self.root.add_widget(btn)
-
-    def request_reset(self):
-        if self.mode == "host":
-            with self.host_lock:
-                self.reset_requested = True
-            self.match_over = False
-            self.winner_id = None
-            self.show_game()
-        elif self.mode == "client":
-            try:
-                self.sock.sendall(encode("reset", {}))
-            except OSError:
-                pass
-            self.match_over = False
-            self.winner_id = None
-            self.show_game()
 
     def get_local_ip(self):
         try:

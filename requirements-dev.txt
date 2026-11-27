@@ -1,0 +1,8 @@
+# Для сборки .exe и проверки проекта. Ставить поверх requirements.txt:
+#     pip install -r requirements-dev.txt
+-r requirements.txt
+
+pyinstaller==6.22.3
+
+# Ветка под Android (main.py + buildozer.spec) — нужна только если собирать APK
+kivy==2.3.1
